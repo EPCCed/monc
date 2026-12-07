@@ -12,13 +12,12 @@ module fftsolver_mod
        init_halo_communication, finalise_halo_communication, blocking_halo_swap, get_single_field_per_halo_cell
   use registry_mod, only : is_component_enabled
   use logging_mod, only : LOG_ERROR, log_master_log, LOG_INFO, log_master_newline
-  use mpi, only : MPI_REQUEST_NULL, MPI_STATUSES_IGNORE,MPI_Wtime, mpi_comm_rank
+  use mpi, only : MPI_REQUEST_NULL, MPI_STATUSES_IGNORE,MPI_Wtime, mpi_comm_rank, mpi_comm_type_shared, mpi_info_null, &
+                   & MPI_COMM_SPLIT_TYPE, mpi_comm_size
   use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real
   use conversions_mod, only : conv_to_string
 #ifdef CUDA
   use cudafor
-#endif
-#ifdef CUDECOMP
   use cudecomp
 #endif
 
@@ -67,17 +66,69 @@ contains
     fftsolver_get_descriptor%finalisation=>finalisation_callback
   end function fftsolver_get_descriptor
 
+#ifdef CUDA
+  !> Ensure processes are attached to 'correct' gpu
+  !! Find total number of gpus on node.
+  !! find total number of mpi ranks on node.
+  !! Ensure that mpi ranks are equally distributed
+  !! amongst the available gpus.
+  !! - this version of the code just divides the
+  !!   ranks across the gpus. This does not take into
+  !!   account numa regions etc.
+  !! - This is suboptimal, as eg on AIRE
+  !!   procs 0-5 have no gpu, 6 - 11 have 1 gpu,
+  !!   procs 12 - 17 have 1 gpu, and 18-23 have 1 gpu. 
+  !!   Need to look at process binding, and affinity
+  subroutine allocate_gpus(dev_num, current_state)
+    integer, intent(out) :: dev_num
+    type(model_state_type), intent(inout) :: current_state
+    integer :: world_size, world_rank
+    integer :: nDevices
+    integer :: local_rank, local_size, istat, local_comm, i
+    integer :: istat, ierr
+    type (cudaDeviceProp) :: prop
+
+    istat = cudaGetDeviceCount(nDevices)
+    call cuda_error()
+    call MPI_COMM_SIZE(current_state%parallel%monc_communicator, world_size, istat)
+    call MPI_Comm_rank(current_state%parallel%monc_communicator, world_rank, istat)
+    call MPI_COMM_SPLIT_TYPE(current_state%parallel%monc_communicator, &
+                            &MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, local_comm, ierr)
+    call MPI_COMM_RANK(local_comm, local_rank, ierr)
+    
+    dev_num = modulo(local_rank, nDevices)
+
+    print *, "Number of CUDA - capable devices :", nDevices
+    if (local_rank==0) then
+      do i = 0, nDevices -1
+        istat = cudaGetDeviceProperties ( prop , i )
+        print *,"Device:", i,", name:", trim ( prop%name )
+      end do
+    end if
+    call cuda_error()
+
+  end subroutine allocate_gpus
+#endif
+
   !> This initialisation callback sets up the pencil fft module, allocates data for the fourier space pressure term (might be
   !! different size than p) and populates cos x and y
   subroutine initialisation_callback(current_state)
     type(model_state_type), target, intent(inout) :: current_state
 
-    integer :: i, my_y_start, my_x_start
+    integer :: i, my_y_start, my_x_start, gpu, ierr, istat, rank
     
     ! filter for immersed boundary
     integer :: j, x_size, y_size
     real(kind=DEFAULT_PRECISION) :: tmp1, tmp2, tmp3, fn, ff, cutoff
     logical :: l_tmp
+
+#ifdef CUDA
+    call MPI_Comm_rank(current_state%parallel%monc_communicator, rank, istat)
+    call allocate_gpus(gpu, current_state)
+    print *, "###DEBUG### rank:", rank, ", gpu id:",gpu
+    ierr = cudaSetDevice(gpu)
+    call cuda_error()
+#endif
 
     if (.not. is_component_enabled(current_state%options_database, "diverr")) then
       call log_master_log(LOG_ERROR, "The FFT solver component requires the diverr component to be enabled")
@@ -99,7 +150,7 @@ contains
            *(cos(2.0_DEFAULT_PRECISION*PI*real(((i-1)+(my_x_start-1))/2, kind=DEFAULT_PRECISION)/&
            real(current_state%global_grid%size(X_INDEX), kind=DEFAULT_PRECISION))-1.0_DEFAULT_PRECISION)
     end do 
-#ifdef CUDECOMP
+#ifdef CUDA
     !allocate(cos_x_d(fourier_space_sizes(X_INDEX)))
     cos_x_d(1:fourier_space_sizes(X_INDEX)) = cos_x(1:fourier_space_sizes(X_INDEX))
 #endif
@@ -113,7 +164,7 @@ contains
            *(cos(2.0_DEFAULT_PRECISION*PI*real(((i-1)+(my_y_start-1))/2, kind=DEFAULT_PRECISION)/&
            real(current_state%global_grid%size(Y_INDEX), kind=DEFAULT_PRECISION))-1.0_DEFAULT_PRECISION)
     end do    
-#ifdef CUDECOMP
+#ifdef CUDA
     !allocate(cos_y_d(fourier_space_sizes(Y_INDEX)))
     cos_y_d(1:fourier_space_sizes(Y_INDEX)) = cos_y(1:fourier_space_sizes(Y_INDEX))
 #endif
@@ -152,7 +203,7 @@ contains
       end if ! filter_enabled
   end if
 
-#ifdef CUDECOMP
+#ifdef CUDA
     allocate(s1_d(fourier_space_sizes(Z_INDEX), fourier_space_sizes(Y_INDEX), fourier_space_sizes(X_INDEX)))
     allocate(b1_d(fourier_space_sizes(Z_INDEX), fourier_space_sizes(Y_INDEX), fourier_space_sizes(X_INDEX)))
     cza_d(1:fourier_space_sizes(Z_INDEX)) = current_state%global_grid%configuration%vertical%cza(1:fourier_space_sizes(Z_INDEX))
@@ -181,7 +232,7 @@ contains
     integer ipi, ipj, ipk
     integer :: start_loc(3), end_loc(3), i, ii
     real(kind=DEFAULT_PRECISION) :: tstart, tstop, t1, t2
-#ifdef CUDECOMP
+#ifdef CUDA
     real(kind=DEFAULT_PRECISION), allocatable, device, dimension(:,:,:) :: real_d, spec_d
 #endif
     do i=1,3
@@ -197,7 +248,7 @@ contains
 #endif
 
     tstart = MPI_Wtime()
-#ifdef CUDECOMP
+#ifdef CUDA
     ! allocate gpu arrays
     allocate(real_d(start_loc(Z_INDEX):end_loc(Z_INDEX), start_loc(Y_INDEX):end_loc(Y_INDEX), start_loc(X_INDEX):end_loc(X_INDEX)))
     allocate(spec_d(size(pt, 1), size(pt, 2), size(pt, 3)))
@@ -205,7 +256,7 @@ contains
     real_d = current_state%p%data(start_loc(Z_INDEX):end_loc(Z_INDEX), start_loc(Y_INDEX):end_loc(Y_INDEX), start_loc(X_INDEX):end_loc(X_INDEX))
     ! do forward 3dfft on gpu
     call perform_forward_3dfft_cd(current_state, real_d, spec_d)
-#ifndef CUDECOMP2
+#ifndef GPUTRIDIAG
     ! move data to ram
     pt = spec_d
 #endif
@@ -219,7 +270,7 @@ contains
 
     t1 = MPI_Wtime()
 #ifndef FFT_TEST_MODE
-#ifdef CUDECOMP2
+#ifdef GPUTRIDIAG
     ii = cudaDeviceSynchronize()
     t1 = MPI_Wtime()
     call tridiagonal_solver_g(current_state, spec_d, fourier_space_sizes)
@@ -237,8 +288,8 @@ contains
     ! in the forwards transformation 
     
     t1 = MPI_Wtime()
-#ifdef CUDECOMP
-#ifndef CUDECOMP2
+#ifdef CUDA
+#ifndef GPUTRIDIAG
     ! move data to gpu
     spec_d = pt
 #endif
@@ -315,12 +366,12 @@ contains
     t_per_trisolve = tsolve / nsolve
     t_per_forward = tforward / nforward
     t_per_backward = tback / nback
-#ifdef CUDECOMP
+#ifdef CUDA
     call log_master_log(LOG_INFO, "Using GPU for FFT solve and transpose")
 #else
     call log_master_log(LOG_INFO, "Using CPU for FFT solve and transpose")
 #endif
-#ifdef CUDECOMP2
+#ifdef GPUTRIDIAG
     call log_master_log(LOG_INFO, "Using GPU for tridiagonal solve")
 #else
     call log_master_log(LOG_INFO, "Using CPU for tridiagonal solve")
@@ -434,7 +485,7 @@ contains
     end if
   end subroutine tridiagonal_solver
 
-#ifdef CUDECOMP
+#ifdef CUDA
   !> Does the tridiagonal solve on the gpu.
   !! pressure_term_d layout should be (in monc dimensions): Z, Yhat, Xhat,
   !! with Z from 1 to nz, Yhat from 1 to ny, and Xhat from 1 to nx.
@@ -455,7 +506,7 @@ contains
     i = blockDim%z * (blockIdx%z-1) + threadIdx%z
     j = blockDim%y * (blockIdx%y-1) + threadIdx%y
 
-    if (i <= nx ) then
+    if (i >= startX .and. i <= nx ) then
       j_start = merge(3, 1, startY == 1 .and.  startX == 1 .and. i .lt. 3)
       if ( j >= j_start .and. j <= ny) then
         cij_d = cos_x_d(i) + cos_y_d(j)
@@ -491,7 +542,19 @@ contains
   end subroutine gpu_solve
 #endif
 
-#ifdef CUDECOMP
+#ifdef CUDA
+  subroutine cuda_error()
+    integer :: ierrSync, ierrAsync
+    ierrSync = cudaGetLastError ()
+    ierrAsync = cudaDeviceSynchronize ()
+    if ( ierrSync /= cudaSuccess ) then
+      print *, 'Sync kernel error :', trim ( cudaGetErrorString ( ierrSync ))
+    end if
+    if ( ierrAsync /= cudaSuccess ) then
+      print *, 'Async kernel error :', trim ( cudaGetErrorString ( ierrAsync ))
+    end if
+  end subroutine cuda_error
+
   !> The GPU Version of tridiagonal solver which runs in Fourier space on the pressure terms. Note that because we are going
   !! from n reals to n/2+1 complex numbers (and into their reals for this solver) then there might be more data 
   !! in the pressure term than in p. Therefore use the space sizes which are provided as an argument to this
@@ -517,14 +580,7 @@ contains
 
     call gpu_solve<<<grid, tBlock >>>(pressure_term_d, fourier_space_sizes(X_INDEX), fourier_space_sizes(Y_INDEX), fourier_space_sizes(Z_INDEX),&
                              & current_state%local_grid%start(X_INDEX), current_state%local_grid%start(Y_INDEX))
-    ierrSync = cudaGetLastError ()
-    ierrAsync = cudaDeviceSynchronize ()
-    if ( ierrSync /= cudaSuccess ) then
-      print *, 'Sync kernel error :', trim ( cudaGetErrorString ( ierrSync ))
-    end if
-    if ( ierrAsync /= cudaSuccess ) then
-      print *, 'Async kernel error :', trim ( cudaGetErrorString ( ierrAsync ))
-    end if
+    call cuda_error()
 
   end subroutine tridiagonal_solver_g
 #endif

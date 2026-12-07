@@ -10,19 +10,14 @@ module pencil_fft_mod
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX, global_grid_type
   use state_mod, only : model_state_type
   use, intrinsic :: iso_c_binding
-  use mpi, only : MPI_DOUBLE_COMPLEX, MPI_INT, MPI_COMM_SELF,MPI_Wtime, mpi_comm_rank
+  use mpi, only : MPI_DOUBLE_COMPLEX, MPI_INT, MPI_COMM_SELF,MPI_Wtime, mpi_comm_rank, mpi_comm_size
   use fftnorth_mod, only: fftn_r2c, fftn_c2r, fftn_init, fftn_finalise
   use optionsdatabase_mod, only: options_get_integer
   use logging_mod, only: LOG_INFO, log_master_log, log_master_newline
   use conversions_mod, only : conv_to_string
-#ifdef GPU
-#if defined(CUDA)
+#ifdef CUDA
   use cudafor
   use cufft
-#elif defined(ROCM)
-#endif
-#endif
-#ifdef CUDECOMP
   use cudecomp
 #endif
   implicit none
@@ -62,7 +57,7 @@ module pencil_fft_mod
 
   integer :: rank
 
-#ifdef CUDECOMP
+#ifdef CUDA
   type(cudecompGridDescConfig) :: config_cudecomp_T1, config_cudecomp_T2, config_cudecomp_T3
   type(cudecompHandle) :: handle_cudecomp_T1, handle_cudecomp_T2, handle_cudecomp_T3
   type(cudecompGridDesc) :: grid_desc_cudecomp_T1, grid_desc_cudecomp_T2, grid_desc_cudecomp_T3
@@ -122,7 +117,7 @@ contains
     end if
 
     call initialise_transpositions(current_state, y_distinct_sizes, x_distinct_sizes)
-#ifdef CUDECOMP
+#ifdef CUDA
     call initialise_cudecomp(current_state)
 #endif
     call mpi_comm_rank(current_state%parallel%monc_communicator, rank, ierr)
@@ -162,12 +157,13 @@ contains
   end subroutine print_shape_c
 
 
-#ifdef CUDECOMP
+#ifdef CUDA
+
   subroutine initialise_cudecomp(current_state)
     type(model_state_type), intent(inout) :: current_state
-    integer :: istat, p_rows, p_cols, ierr
+    integer :: istat, p_rows, p_cols, ierr, gpu, rank
     logical :: print_info
-    ierr = cudaSetDevice(0)    
+        
     istat = cudecompInit(handle_cudecomp_T1, current_state%parallel%monc_communicator)
 
     istat = cudecompGridDescConfigSetDefaults(config_cudecomp_T1)
@@ -245,12 +241,12 @@ contains
     !call MPI_Allreduce(tforward,tgf,1,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierr))
     !call MPI_Allreduce(tbackward,tgb,1,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierr))
     call MPI_Comm_rank(monc_communicator,i,ierr)
-#if defined(GPU)
+#ifdef CUDA
     call log_master_log(LOG_INFO, "Using GPU for FFT")
 #else
     call log_master_log(LOG_INFO, "Using CPU for FFT")
 #endif
-#ifdef CUDECOMP
+#ifdef CUDA
     call log_master_log(LOG_INFO, "Using GPU for Transposes, but not for tridiagonal solve")
 #else
     call log_master_log(LOG_INFO, "Using CPU for Transposes")
@@ -279,14 +275,14 @@ contains
    
     call transpose_and_forward_fft_in_y(current_state, source_data, buffer1, real_buffer1)
     call transpose_and_forward_fft_in_x(current_state, real_buffer1, buffer2, real_buffer2)
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(y_from_x_transposition, (/X_INDEX, Z_INDEX, Y_INDEX/), dim_x_comm, BACKWARD, &
          real_buffer2, real_buffer3)
 #else
     call transpose_x_to_y_cudecomp_T3(real_buffer2, real_buffer3)
 #endif
 
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(z_from_y_transposition, (/Y_INDEX, X_INDEX, Z_INDEX/), dim_y_comm, BACKWARD, &
        real_buffer3, target_data)
 #else 
@@ -294,7 +290,7 @@ contains
 #endif
   end subroutine perform_forward_3dfft
 
-#ifdef CUDECOMP
+#ifdef CUDA
   !> Perform 3D FFT on GPU using cuDecomp and cuFFT. 
   !! Data remains on the GPU for the whole subroutine.
   !!
@@ -401,14 +397,14 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: source_data
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: target_data
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(y_from_z_2_transposition, (/Z_INDEX, Y_INDEX, X_INDEX/), dim_y_comm, FORWARD, &
        source_data, real_buffer3)
 #else
     call transpose_z_to_y_cudecomp_T3(source_data, real_buffer3)
 #endif
 
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(x_from_y_2_transposition, (/Y_INDEX, X_INDEX, Z_INDEX/), dim_x_comm, FORWARD, &
        real_buffer3, real_buffer2)
 #else
@@ -432,7 +428,7 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout), device :: source_data
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout), device :: target_data
-#ifdef CUDECOMP
+#ifdef CUDA
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), device, allocatable :: source_data_d, real_buffer1_d
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), device, allocatable :: real_buffer3_d, real_buffer2_d, fft_in_x_buffer_d, fft_in_y_buffer_d
     complex*16, dimension(:,:,:), device, allocatable :: buffer2_d, buffer1_d
@@ -545,7 +541,7 @@ contains
   !> Initialises memory for the buffers used in the FFT
   !
   subroutine initialise_buffers()
-#ifndef CUDECOMP
+#ifndef CUDA
     allocate(fft_in_y_buffer(y_from_z_transposition%my_pencil_size(Y_INDEX), y_from_z_transposition%my_pencil_size(X_INDEX), &
                         y_from_z_transposition%my_pencil_size(Z_INDEX)), &
             buffer1(y_from_z_transposition%my_pencil_size(Y_INDEX)/2+1, y_from_z_transposition%my_pencil_size(X_INDEX), &
@@ -678,7 +674,7 @@ contains
     complex(C_DOUBLE_COMPLEX), dimension(:,:,:),  contiguous, pointer, intent(out) :: buffer
 
     ! Transpose globally from Z pencil to Y pencil
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(y_from_z_transposition, (/Z_INDEX, Y_INDEX, X_INDEX/), dim_y_comm, FORWARD, &
        source_data, fft_in_y_buffer)
 #else
@@ -689,7 +685,7 @@ contains
     call convert_complex_to_real(buffer, real_buffer)
   end subroutine transpose_and_forward_fft_in_y
 
-#ifdef CUDECOMP
+#ifdef CUDA
   subroutine transpose_z_to_y_cudecomp_T1(source_data, dest_data)
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: source_data
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: dest_data
@@ -805,7 +801,7 @@ contains
          x_from_y_2_transposition%my_pencil_size(Y_INDEX) * x_from_y_2_transposition%my_pencil_size(Z_INDEX), 2) 
 
     ! Transpose globally from X pencil to Y pencil
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(y_from_x_2_transposition, (/X_INDEX, Z_INDEX, Y_INDEX/), dim_x_comm, BACKWARD, &
        fft_in_x_buffer, real_buffer)
 #else
@@ -825,7 +821,7 @@ contains
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: buffer1, buffer3
 
     ! Go from global Y pencil to global X pencil
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(x_from_y_transposition, (/Y_INDEX, X_INDEX, Z_INDEX/), dim_x_comm, FORWARD, &
        buffer1, fft_in_x_buffer)
 #else
@@ -855,7 +851,7 @@ contains
          y_from_x_2_transposition%my_pencil_size(X_INDEX) * y_from_x_2_transposition%my_pencil_size(Z_INDEX), 4)
 
     ! Go from global Y pencil to global Z pencil
-#ifndef CUDECOMP
+#ifndef CUDA
     call transpose_to_pencil(z_from_y_2_transposition, (/Y_INDEX, X_INDEX, Z_INDEX/), dim_y_comm, BACKWARD, &
        fft_in_y_buffer, real_buffer)
 #else
@@ -1071,7 +1067,7 @@ contains
     ncols=size(source_data,2)* size(source_data,3)
 
     tstart = MPI_Wtime()
-#if !defined(GPU)
+#if !defined(CUDA)
     call fftn_init(row_size)
 
     do i=1,size(source_data,3)
