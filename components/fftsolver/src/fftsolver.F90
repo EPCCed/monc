@@ -44,7 +44,7 @@ module fftsolver_mod
   real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable :: filter_coefs
   integer :: kmax
 
-#ifdef CUDECOMP
+#ifdef CUDA
   !real(kind=DEFAULT_PRECISION), dimension(:), allocatable, device :: cos_x_d, cos_y_d
   !real(kind=DEFAULT_PRECISION), dimension(:), allocatable, device :: cza_d, czg_d, czh_d, czb_d
 
